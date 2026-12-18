@@ -6,6 +6,7 @@ BatteryConfig they are translated into by :func:`db_config_into_battery_config`.
 See :mod:`pydpeet.vebtan.read` for how these are populated.
 """
 
+import re
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -52,24 +53,65 @@ class DbBatteryType:
 DbBatteryConfigEntry: TypeAlias = tuple[_BatteryConfigClass, DbBatteryType]
 
 
-def _parse_float(value: str, field_name: str, cell_name: str) -> float:
-    """Parse a numeric string from the battery db, raising a clear error on invalid data."""
-    try:
-        return float(value)
-    except (TypeError, ValueError) as e:
-        raise ValueError(f"Battery cell '{cell_name}': could not parse '{field_name}' value {value!r} as float") from e
+# Supported units per base unit: lower-case unit -> (base unit, factor to base unit)
+_UNIT_FACTORS: dict[str, tuple[str, float]] = {
+    "v": ("V", 1.0),
+    "mv": ("V", 1e-3),
+    "ah": ("Ah", 1.0),
+    "mah": ("Ah", 1e-3),
+    "wh": ("Wh", 1.0),
+    "mwh": ("Wh", 1e-3),
+    "kwh": ("Wh", 1e3),
+}
+
+# Number (decimal point or comma, optional exponent), optional unit, optional note in brackets such as "(calc)"
+_QUANTITY_RE = re.compile(r"^\s*([-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z]*)\s*(?:\([^)]*\))?\s*$")
 
 
-def _parse_optional_float(value: str | None, field_name: str, cell_name: str) -> float | None:
-    if value is None:
+def _parse_quantity(value: str, expected_unit: str, field_name: str, cell_name: str) -> float:
+    """
+    Parse a numeric string from the battery db, with an optional unit, into ``expected_unit``.
+
+    Examples (``expected_unit="V"``): ``"4.2"`` -> 4.2, ``"4.2 V"`` -> 4.2, ``"3,7 V"`` -> 3.7,
+    ``"4200 mV"`` -> 4.2. Examples (``expected_unit="Ah"``): ``"1500 mAh"`` -> 1.5,
+    ``"4.8 Ah (meas)"`` -> 4.8. Without a unit, ``expected_unit`` is assumed.
+
+    Raises
+    ------
+    ValueError
+        If the value cannot be read, the unit is unknown or does not match ``expected_unit``.
+    """
+    match = _QUANTITY_RE.match(str(value))
+    if match is None:
+        raise ValueError(
+            f"Battery cell '{cell_name}': could not parse '{field_name}' value {value!r} as a number "
+            f"(expected unit: {expected_unit})"
+        )
+    number = float(match.group(1).replace(",", "."))
+    unit = match.group(2).lower()
+    if not unit:
+        return number
+    if unit not in _UNIT_FACTORS:
+        raise ValueError(f"Battery cell '{cell_name}': unknown unit in '{field_name}' value {value!r}")
+    base_unit, factor = _UNIT_FACTORS[unit]
+    if base_unit != expected_unit:
+        raise ValueError(
+            f"Battery cell '{cell_name}': unit of '{field_name}' value {value!r} does not match "
+            f"expected unit {expected_unit}"
+        )
+    return number * factor
+
+
+def _parse_optional_quantity(value: str | None, expected_unit: str, field_name: str, cell_name: str) -> float | None:
+    if value is None or str(value).strip() == "":
         return None
-    return _parse_float(value, field_name, cell_name)
+    return _parse_quantity(value, expected_unit, field_name, cell_name)
 
 
-def _parse_required_float(value: str | None, field_name: str, cell_name: str) -> float:
-    if value is None:
+def _parse_required_quantity(value: str | None, expected_unit: str, field_name: str, cell_name: str) -> float:
+    if value is None or str(value).strip() == "":
         raise ValueError(f"Battery cell '{cell_name}': required field '{field_name}' must not be null")
-    return _parse_float(value, field_name, cell_name)
+    return _parse_quantity(value, expected_unit, field_name, cell_name)
 
 
 def db_config_into_battery_config(battery_cell: DbBatteryCell, battery_type: DbBatteryType) -> _BatteryConfigClass:
@@ -83,7 +125,9 @@ def db_config_into_battery_config(battery_cell: DbBatteryCell, battery_type: DbB
     battery_type : DbBatteryType
         The linked battery type. Its numeric fields (``cNom``, ``vMax``, ``vMin``)
         are parsed to floats and mapped onto ``c_ref``, ``max_voltage`` and
-        ``min_voltage``.
+        ``min_voltage``. Values may carry a unit and a decimal comma
+        (e.g. ``"4.2 V"``, ``"3,7 V"``, ``"1500 mAh"``); they are converted to V and Ah.
+        Values without a unit are taken as V and Ah.
 
         ``vMax`` and ``vMin`` are required: they map onto non-optional
         BatteryConfig fields that the analyze functions use in arithmetic.
@@ -98,11 +142,12 @@ def db_config_into_battery_config(battery_cell: DbBatteryCell, battery_type: DbB
     Raises
     ------
     ValueError
-        If ``vMax`` or ``vMin`` is null, if a numeric field cannot be parsed as
-        a float, or if ``min_voltage`` is not lower than ``max_voltage``.
+        If ``vMax`` or ``vMin`` is null or empty, if a numeric field cannot be parsed,
+        has an unknown unit or a unit that does not match (e.g. ``"4.2 Ah"`` for ``vMax``),
+        or if ``min_voltage`` is not lower than ``max_voltage``.
     """
-    max_voltage = _parse_required_float(battery_type.v_max, "vMax", battery_cell.name)
-    min_voltage = _parse_required_float(battery_type.v_min, "vMin", battery_cell.name)
+    max_voltage = _parse_required_quantity(battery_type.v_max, "V", "vMax", battery_cell.name)
+    min_voltage = _parse_required_quantity(battery_type.v_min, "V", "vMin", battery_cell.name)
 
     if min_voltage >= max_voltage:
         raise ValueError(
@@ -112,7 +157,7 @@ def db_config_into_battery_config(battery_cell: DbBatteryCell, battery_type: DbB
 
     return battery_config_wrapper(
         cell_name=battery_cell.name,
-        c_ref=_parse_optional_float(battery_type.c_nom, "cNom", battery_cell.name),
+        c_ref=_parse_optional_quantity(battery_type.c_nom, "Ah", "cNom", battery_cell.name),
         max_voltage=max_voltage,
         min_voltage=min_voltage,
     )

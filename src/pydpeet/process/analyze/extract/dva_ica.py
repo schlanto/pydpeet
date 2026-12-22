@@ -1,4 +1,7 @@
 import logging
+import warnings
+from dataclasses import replace
+from typing import Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -6,7 +9,7 @@ import pandas as pd
 from scipy import integrate
 from scipy.signal import savgol_filter
 
-from pydpeet.process.analyze.configs.battery_config import battery_config_wrapper
+from pydpeet.process.analyze.configs.battery_config import _BatteryConfigClass
 from pydpeet.process.analyze.extract.ocv import extract_ocv_iocv
 from pydpeet.process.analyze.soc import SocMethod, add_soc
 from pydpeet.process.sequence.configs.config import (
@@ -22,54 +25,110 @@ from pydpeet.process.sequence.step_analyzer import (
 def extract_ocv_dva_ica(
     df_primitives: pd.DataFrame = None,
     df: pd.DataFrame = None,
-    min_pause_lenght: float = 120.0,
+    config: _BatteryConfigClass = None,
+    min_pause_length: float = 120.0,
     min_loops: float = 70,
-    soc_max_voltage: float = 4.21,
-    soc_min_voltage: float = 2.49,
-    soc_c_ref: float = 4.8,
+    soc_max_voltage: Optional[float] = None,
+    soc_min_voltage: Optional[float] = None,
+    soc_c_ref: Optional[float] = None,
     savgol: bool = False,
-    savgol_window_lenght_percentage: float = 0.07,
+    savgol_window_length_percentage: float = 0.07,
     visualize: bool = False,
+    *,
+    min_pause_lenght: Optional[float] = None,
+    savgol_window_lenght_percentage: Optional[float] = None,
 ) -> pd.DataFrame:
     """
     Compute DVA and ICA curves from given data.
 
+    The iOCV blocks are detected with :func:`extract_ocv_iocv`. For every block, the
+    differential voltage (dV/dQ) and the incremental capacity (dQ/dV) are computed.
+    SOC is computed with the given battery ``config`` if it is not already present
+    in ``df_primitives``.
+
     Parameters
     ----------
     df_primitives : pandas.DataFrame or None
-        DataFrame containing the primitives of the data.
+        DataFrame containing the primitives of the data. Mutually exclusive with ``df``.
     df : pandas.DataFrame or None
-        DataFrame containing the original data.
-    min_pause_lenght : float
+        DataFrame containing the original data. Mutually exclusive with ``df_primitives``.
+        The passed DataFrame is not modified.
+    config : BatteryConfig
+        Battery configuration (required). ``max_voltage``, ``min_voltage`` and ``c_ref``
+        are used for the SOC calculation.
+    min_pause_length : float
         Minimum length of a pause in seconds.
     min_loops : float
         Minimum number of unique IDs.
-    soc_max_voltage : float
-        Maximum voltage of the battery.
-    soc_min_voltage : float
-        Minimum voltage of the battery.
-    soc_c_ref : float
-        Reference capacity of the battery.
+    soc_max_voltage : float or None
+        Optional override of ``config.max_voltage`` for the SOC calculation.
+    soc_min_voltage : float or None
+        Optional override of ``config.min_voltage`` for the SOC calculation.
+    soc_c_ref : float or None
+        Optional override of ``config.c_ref`` for the SOC calculation.
     savgol : bool
         Whether to apply Savitzky-Golay filter to smooth the data.
-    savgol_window_lenght_percentage : float
+    savgol_window_length_percentage : float
         Percentage of the window length for the Savitzky-Golay filter.
     visualize : bool
         Whether to visualize the DVA and ICA curves over SOC.
+    min_pause_lenght : float or None
+        Deprecated, use ``min_pause_length``.
+    savgol_window_lenght_percentage : float or None
+        Deprecated, use ``savgol_window_length_percentage``.
 
     Returns
     -------
     pd.DataFrame
-        DataFrame containing all DVA and ICA curves.
+        DataFrame containing all DVA and ICA curves. Empty (with the result columns
+        ``Capacity_Ah``, ``dV_dQ``, ``dQ_dV`` and ``DVA_ICA_type``) if no iOCV block
+        is found.
+
+    Raises
+    ------
+    ValueError
+        If ``config`` is missing, if both or none of ``df`` and ``df_primitives`` are
+        given, or if ``Test_Time[s]`` of ``df_primitives`` contains duplicates, NaN or
+        is not monotonically increasing.
     """
     logging.info("Executing DVA and ICA computation...")
-    # falls nur ein df übergeben wird:
+
+  
+    if min_pause_lenght is not None:
+        warnings.warn(
+            "'min_pause_lenght' is deprecated, use 'min_pause_length' instead.", DeprecationWarning, stacklevel=2
+        )
+        min_pause_length = min_pause_lenght
+    if savgol_window_lenght_percentage is not None:
+        warnings.warn(
+            "'savgol_window_lenght_percentage' is deprecated, use 'savgol_window_length_percentage' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        savgol_window_length_percentage = savgol_window_lenght_percentage
+
+    if config is None:
+        raise ValueError("config is None, please provide a valid BatteryConfig for extract_ocv_dva_ica!")
+
+    # Optional overrides of the config values for the SOC calculation
+    overrides = {
+        name: value
+        for name, value in (
+            ("max_voltage", soc_max_voltage),
+            ("min_voltage", soc_min_voltage),
+            ("c_ref", soc_c_ref),
+        )
+        if value is not None
+    }
+    if overrides:
+        config = replace(config, **overrides)
+
     if df is not None and df_primitives is not None:
         raise ValueError("Please provide either df or df_primitives, not both!")
 
     if df is not None:
-        df.drop_duplicates(subset=["Test_Time[s]"], inplace=True)
-        df.dropna(subset=["Test_Time[s]"], inplace=True)
+        df = df.drop_duplicates(subset=["Test_Time[s]"])
+        df = df.dropna(subset=["Test_Time[s]"])
         df = df.sort_values("Test_Time[s]")
 
         df_primitives = add_primitive_segments(
@@ -92,15 +151,13 @@ def extract_ocv_dva_ica(
             logging.info("SOC already exists in df_primitives, skipping SOC calculation...")
         else:
             logging.info("SOC column does not exist in df_primitives, adding it...")
-
-            config = battery_config_wrapper(c_ref=soc_c_ref, max_voltage=soc_max_voltage, min_voltage=soc_min_voltage)
             df_primitives = add_soc(
                 df=df_primitives,
                 df_primitives=df_primitives,
                 standard_method=SocMethod.WITH_RESET_WHEN_FULL_AND_EMPTY,
                 config=config,
-                upper_voltage_for_soc=soc_max_voltage,
-                lower_voltage_for_soc=soc_min_voltage,
+                upper_voltage_for_soc=config.max_voltage,
+                lower_voltage_for_soc=config.min_voltage,
             )
 
         df_segments_and_sequences = extract_sequence_overview(df_primitives, config=SequenceOverviewConfig.OCV)
@@ -111,22 +168,8 @@ def extract_ocv_dva_ica(
     logging.info("Calling iOCV detection...")
     # Get every iocv as df
     dfs_per_block = extract_ocv_iocv(
-        min_pause_length=min_pause_lenght, min_loops=min_loops, visualize=False, df_primitives=df_primitives
+        min_pause_length=min_pause_length, min_loops=min_loops, visualize=False, df_primitives=df_primitives
     )
-
-    # Compute SOC
-    logging.info("Checking if SOC exists in dataframe...")
-    if "SOC" in df_primitives.columns:
-        logging.info("SOC already exists in df_primitives, skipping SOC calculation...")
-    else:
-        logging.info("SOC column does not exist in df_primitives, adding it...")
-        df_primitives = add_soc(
-            df_primitives.copy(),
-            method="withResetWhenFullAndEmpty",
-            max_Voltage=soc_max_voltage,
-            min_Voltage=soc_min_voltage,
-            C_ref=soc_c_ref,
-        )
 
     logging.info("Computing Capacity in Ah...")
     capacity_Ah_points = (
@@ -149,6 +192,8 @@ def extract_ocv_dva_ica(
             block_type = "Charge"
         elif matching_row["Discharge_iOCV"].iloc[0] != 0:
             block_type = "Discharge"
+        else:
+            block_type = "Unknown"
 
         df_block["DVA_ICA_type"] = block_type
         dfs_with_type.append(df_block)
@@ -175,7 +220,7 @@ def extract_ocv_dva_ica(
             # clean_mask to handle prepended NaN value
             clean_mask = df_dva_ica["dQ_dV"].notna()
             clean_vals = df_dva_ica.loc[clean_mask, "dQ_dV"]
-            window_length = int(len(clean_vals) * savgol_window_lenght_percentage)
+            window_length = int(len(clean_vals) * savgol_window_length_percentage)
             if window_length % 2 == 0:
                 window_length += 1
             window_length = max(window_length, 5)
@@ -222,6 +267,14 @@ def extract_ocv_dva_ica(
 
         plt.tight_layout()
         plt.show()
+    if not all_dva_ica_curves:
+        logging.warning("extract_ocv_dva_ica: no iOCV block found, returning an empty DataFrame.")
+        return df_primitives.iloc[0:0].assign(
+            dV_dQ=pd.Series(dtype=float),
+            dQ_dV=pd.Series(dtype=float),
+            DVA_ICA_type=pd.Series(dtype=object),
+        )
+
     logging.info("Returning DataFrame with all DVA and ICA Curves...")
 
     return pd.concat(all_dva_ica_curves, ignore_index=True)

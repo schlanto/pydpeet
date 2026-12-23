@@ -161,22 +161,40 @@ def split_df_by_blocks(
     Returns:
         list[pd.DataFrame]: List of DataFrames per block.
     """
-    dfs_per_block = []
+    import numpy as np
+
+    dfs_per_block: list[pd.DataFrame] = []
+    if not blocks:
+        return dfs_per_block
     ids = df_filtered["ID"].values
 
+    # First and last row position of every ID, computed once (O(N log N)) instead of scanning the whole ID
+    # array for every block (O(blocks x N)). A block starts at the FIRST row of start_id and ends at the LAST
+    # row of end_id, also if IDs repeat.
+    try:
+        unique_ids, first_positions = np.unique(ids, return_index=True)
+        last_positions = len(ids) - 1 - np.unique(ids[::-1], return_index=True)[1]
+    except TypeError:  # IDs that cannot be sorted (mixed object types): per-block scan as before
+        unique_ids = None
+
+    def _positions(start_id, end_id):
+        if unique_ids is None:
+            start_positions = (ids == start_id).nonzero()[0]
+            end_positions = (ids == end_id).nonzero()[0]
+            if len(start_positions) == 0 or len(end_positions) == 0:
+                return None, None
+            return start_positions[0], end_positions[-1]
+        found = []
+        for id_value, positions in ((start_id, first_positions), (end_id, last_positions)):
+            k = np.searchsorted(unique_ids, id_value)
+            found.append(positions[k] if k < len(unique_ids) and unique_ids[k] == id_value else None)
+        return found[0], found[1]
+
     for block in blocks:
-        start_id = block["start_id"]
-        end_id = block["end_id"]
+        start_idx, end_idx = _positions(block["start_id"], block["end_id"])
 
-        # Find ALL positions of start_id and end_id
-        start_positions = (ids == start_id).nonzero()[0]
-        end_positions = (ids == end_id).nonzero()[0]
-
-        if len(start_positions) == 0 or len(end_positions) == 0:
+        if start_idx is None or end_idx is None:
             continue  # skip if not found
-
-        start_idx = start_positions[0]
-        end_idx = end_positions[-1]
 
         df_block = df_filtered.iloc[start_idx : end_idx + 1].copy()
         dfs_per_block.append(df_block)
